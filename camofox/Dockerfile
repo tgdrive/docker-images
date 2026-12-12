@@ -1,10 +1,10 @@
-# Build from this repository root. The maintained fork requires a pinned revision.
+# Resolve the build arguments with camofox/resolve-versions.sh before building.
 FROM docker.io/oven/bun:1 AS bun
 
 FROM docker.io/library/debian:trixie-slim AS browser
 ARG TARGETARCH
-ARG CAMOUFOX_VERSION=159.0
-ARG CAMOUFOX_RELEASE=beta.43
+ARG CAMOUFOX_VERSION
+ARG CAMOUFOX_RELEASE
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip \
     && rm -rf /var/lib/apt/lists/*
 # Versions are overridable without editing architecture-specific hashes.
@@ -25,13 +25,13 @@ RUN set -eu; \
     chmod -R a+rX /opt/camoufox-cache
 # Upstream enables GeoIP by default. Bundle its database too: a first-run
 # downloader would otherwise write progress to the MCP stdout channel.
-ARG GEOIP_RELEASE=2026.11.25
+ARG GEOIP_RELEASE
 RUN curl --fail --location --retry 3 -o /opt/camoufox-cache/camoufox/GeoLite2-City.mmdb \
     "https://github.com/P3TERX/GeoLite.mmdb/releases/download/${GEOIP_RELEASE}/GeoLite2-City.mmdb"
 
 FROM docker.io/library/debian:trixie-slim AS dependencies
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
-ARG CAMOFOX_REVISION=f66e77727dc478c9d8aadab6be2c49129f345d52
+ARG CAMOFOX_REVISION
 WORKDIR /app
 RUN test -n "$CAMOFOX_REVISION" \
     && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -51,9 +51,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && bun pm cache rm
 
 FROM docker.io/library/debian:trixie-slim
-ARG CAMOFOX_REVISION=f66e77727dc478c9d8aadab6be2c49129f345d52
-ARG CAMOUFOX_VERSION=159.0
-ARG CAMOUFOX_RELEASE=beta.43
+ARG CAMOFOX_REVISION
+ARG CAMOUFOX_VERSION
+ARG CAMOUFOX_RELEASE
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 LABEL org.opencontainers.image.source="https://github.com/tgdrive/docker-images" \
     org.opencontainers.image.revision="${CAMOFOX_REVISION}" \
@@ -65,13 +65,16 @@ ENV NODE_ENV=production \
     CAMOUFOX_INSTALL_DIR=/opt/camoufox-cache/camoufox \
     MCP_CAMOUFOX_BUNDLED=1 \
     DISPLAY=:99
+# Serve only the noVNC static assets, without the package's Node.js tools.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgtk-3-0 libdbus-glib-1-2 libxt6 libasound2 libx11-xcb1 \
     libxcomposite1 libxcursor1 libxdamage1 libxfixes3 libxi6 libxrandr2 \
     libxrender1 libxss1 libxtst6 libegl1 libgl1-mesa-dri libgbm1 \
-    xvfb openbox xdotool x11-utils x11-xserver-utils procps \
+    xvfb openbox tigervnc-scraping-server websockify xdotool x11-utils x11-xserver-utils procps \
     fonts-liberation fonts-noto-color-emoji fontconfig ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && cd /tmp && apt-get download novnc && dpkg-deb -x novnc_*.deb /tmp/novnc \
+    && mv /tmp/novnc/usr/share/novnc /usr/share/novnc \
+    && rm -rf /tmp/novnc /tmp/novnc_*.deb /var/lib/apt/lists/*
 COPY --from=browser --chown=1000:1000 /opt/camoufox-cache /opt/camoufox-cache
 WORKDIR /app
 COPY --from=production-dependencies /app/node_modules ./node_modules
