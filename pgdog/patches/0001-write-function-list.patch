@@ -1,0 +1,224 @@
+diff --git a/pgdog-config/src/general.rs b/pgdog-config/src/general.rs
+index f57c1b66..7cc3dfd7 100644
+--- a/pgdog-config/src/general.rs
++++ b/pgdog-config/src/general.rs
+@@ -248,6 +248,19 @@ pub struct General {
+     #[serde(default)]
+     pub read_write_split: ReadWriteSplit,
+ 
++    /// Additional SQL functions whose calls must be routed as writes.
++    ///
++    /// Names are matched exactly against parsed SQL identifiers. An unqualified
++    /// name matches that function in any schema; a schema-qualified name matches
++    /// only that schema. Unquoted SQL identifiers are folded to lowercase by
++    /// PostgreSQL. Regular expressions are not supported.
++    ///
++    /// This list extends, rather than replaces, built-in write function detection.
++    ///
++    /// _Default:_ `[]`
++    #[serde(default)]
++    pub write_function_list: Vec<String>,
++
+     /// Path to the TLS certificate PgDog will use to setup TLS connections with clients.
+     ///
+     /// <https://docs.pgdog.dev/configuration/pgdog.toml/general/#tls_certificate>
+@@ -946,6 +959,7 @@ impl Default for General {
+             load_balancing_strategy: Self::load_balancing_strategy(),
+             read_write_strategy: Self::read_write_strategy(),
+             read_write_split: Self::read_write_split(),
++            write_function_list: Vec::new(),
+             tls_certificate: Self::tls_certificate(),
+             tls_private_key: Self::tls_private_key(),
+             tls_client_required: bool::default(),
+@@ -1666,6 +1680,19 @@ mod tests {
+     use super::*;
+     use crate::test_utils::*;
+ 
++    #[test]
++    fn test_write_function_list_config() {
++        let defaults: General = toml::from_str("").expect("empty config is valid");
++        assert!(defaults.write_function_list.is_empty());
++        let configured: General =
++            toml::from_str(r#"write_function_list = ["pg_notify", "app.publish"]"#)
++                .expect("function list is valid");
++        assert_eq!(
++            configured.write_function_list,
++            vec!["pg_notify", "app.publish"]
++        );
++    }
++
+     #[test]
+     fn test_prepared_statements_ttl_defaults() {
+         let general = General::default();
+diff --git a/pgdog/src/backend/pool/cluster.rs b/pgdog/src/backend/pool/cluster.rs
+index f23e00df..5ff287d1 100644
+--- a/pgdog/src/backend/pool/cluster.rs
++++ b/pgdog/src/backend/pool/cluster.rs
+@@ -146,6 +146,8 @@ impl Default for Cluster {
+ /// Sharding configuration from the cluster.
+ #[derive(Debug, Clone, Default)]
+ pub(crate) struct ShardingSchema {
++    /// Additional functions routed to the primary.
++    pub(crate) write_function_list: Vec<String>,
+     /// Number of shards.
+     pub(crate) shards: usize,
+     /// Sharded tables.
+@@ -199,6 +201,7 @@ pub(crate) struct ClusterConfig<'a> {
+     rw_strategy: ReadWriteStrategy,
+     rw_split: ReadWriteSplit,
+     load_balancer: LoadBalancerConfig,
++    write_function_list: &'a [String],
+     schema_admin: bool,
+     cross_shard_disabled: bool,
+     two_pc: bool,
+@@ -265,6 +268,7 @@ impl<'a> ClusterConfig<'a> {
+             multi_tenant,
+             rw_strategy: general.read_write_strategy,
+             rw_split: user.read_write_split.unwrap_or(general.read_write_split),
++            write_function_list: &general.write_function_list,
+             load_balancer: user.load_balancer.or(&config.load_balancer),
+             schema_admin: user.schema_admin,
+             cross_shard_disabled: user
+@@ -320,6 +324,7 @@ impl Cluster {
+             rw_strategy,
+             rw_split,
+             load_balancer,
++            write_function_list,
+             schema_admin,
+             cross_shard_disabled,
+             two_pc,
+@@ -390,6 +395,7 @@ impl Cluster {
+             passwords,
+             pooler_mode,
+             sharding_schema: ShardingSchema {
++                write_function_list: write_function_list.to_vec(),
+                 shards: shards.len(),
+                 tables: sharded_tables,
+                 schemas: sharded_schemas,
+@@ -922,6 +928,7 @@ mod test {
+ 
+             Cluster {
+                 sharding_schema: ShardingSchema {
++                    write_function_list: config.config.general.write_function_list.clone(),
+                     shards: shards.len(),
+                     tables: sharded_tables,
+                     schemas: ShardedSchemas::new(vec![
+@@ -1004,6 +1011,7 @@ mod test {
+                     config.config.general.query_parser,
+                 ),
+                 sharding_schema: ShardingSchema {
++                    write_function_list: config.config.general.write_function_list.clone(),
+                     shards: 1,
+                     rewrite: config.config.rewrite.clone(),
+                     ..Default::default()
+diff --git a/pgdog/src/frontend/router/parser/function.rs b/pgdog/src/frontend/router/parser/function.rs
+index 770a4b51..901dc7cd 100644
+--- a/pgdog/src/frontend/router/parser/function.rs
++++ b/pgdog/src/frontend/router/parser/function.rs
+@@ -36,6 +36,17 @@ impl<'a> Function<'a> {
+         }
+     }
+ 
++    pub(crate) fn matches_write_function(&self, functions: &[String]) -> bool {
++        functions.iter().any(|name| {
++            name == self.name
++                || self.schema.is_some_and(|schema| {
++                    name.strip_prefix(schema)
++                        .and_then(|suffix| suffix.strip_prefix('.'))
++                        == Some(self.name)
++                })
++        })
++    }
++
+     pub(crate) fn extract_func_call(node: Node<'a>) -> Option<&'a nodes::FuncCall> {
+         match node {
+             Node::FuncCall(func) => Some(func),
+diff --git a/pgdog/src/frontend/router/parser/query/test/test_functions.rs b/pgdog/src/frontend/router/parser/query/test/test_functions.rs
+index bfda67f5..eb62b6e1 100644
+--- a/pgdog/src/frontend/router/parser/query/test/test_functions.rs
++++ b/pgdog/src/frontend/router/parser/query/test/test_functions.rs
+@@ -3,6 +3,71 @@ use bytes::Bytes;
+ use super::setup::*;
+ use crate::frontend::router::parser::Shard;
+ 
++#[test]
++fn test_configured_write_functions() {
++    let mut config = (*crate::config::config()).clone();
++    config.config.general.write_function_list =
++        vec!["pg_notify".into(), "app.publish".into(), "MixedCase".into()];
++
++    for (query, writes) in [
++        ("SELECT pg_notify('events', 'changed')", true),
++        ("SELECT pg_catalog.pg_notify('events', 'changed')", true),
++        ("SELECT PG_NOTIFY('events', 'changed')", true),
++        ("SELECT app.publish()", true),
++        ("SELECT other.publish()", false),
++        ("SELECT publish()", false),
++        ("SELECT \"MixedCase\"()", true),
++        ("SELECT mixedcase()", false),
++        ("SELECT length('read only')", false),
++        ("SELECT nextval('sequence')", true),
++        ("SELECT setval('sequence', 1)", true),
++        ("SELECT (SELECT pg_notify('events', 'changed'))", true),
++        ("SELECT 1 WHERE app.publish() IS NOT NULL", true),
++        (
++            "WITH event AS (SELECT app.publish()) SELECT * FROM event",
++            true,
++        ),
++    ] {
++        let mut test = QueryParserTest::new_with_config(&config);
++        let command = test.execute(vec![Query::new(query).into()]);
++        assert_eq!(command.route().is_write(), writes, "{query}");
++    }
++}
++
++#[test]
++fn test_configured_write_function_prepared() {
++    let mut config = (*crate::config::config()).clone();
++    config.config.general.write_function_list = vec!["pg_notify".into()];
++    let mut test = QueryParserTest::new_with_config(&config);
++    let command = test.execute(vec![
++        Parse::named("notify", "SELECT pg_notify($1, $2)").into(),
++        Bind::new_params(
++            "notify",
++            &[
++                crate::net::bind::Parameter {
++                    len: 6,
++                    data: Bytes::from_static(b"events"),
++                },
++                crate::net::bind::Parameter {
++                    len: 7,
++                    data: Bytes::from_static(b"changed"),
++                },
++            ],
++        )
++        .into(),
++    ]);
++    assert!(command.route().is_write());
++}
++
++#[test]
++fn test_empty_write_function_list_preserves_routing() {
++    let mut config = (*crate::config::config()).clone();
++    config.config.general.write_function_list.clear();
++    let mut test = QueryParserTest::new_with_config(&config);
++    let command = test.execute(vec![Query::new("SELECT app.publish()").into()]);
++    assert!(!command.route().is_write());
++}
++
+ #[test]
+ fn test_write_function_advisory_lock() {
+     let mut test = QueryParserTest::new();
+diff --git a/pgdog/src/frontend/router/parser/statement.rs b/pgdog/src/frontend/router/parser/statement.rs
+index a14de20e..bb643917 100644
+--- a/pgdog/src/frontend/router/parser/statement.rs
++++ b/pgdog/src/frontend/router/parser/statement.rs
+@@ -572,6 +572,8 @@ impl<'a, 'b: 'a> StatementParser<'a, 'b> {
+                     let behavior = function.behavior();
+                     walk.cross_shard |= behavior.cross_shard;
+                     walk.mutates |= behavior.writes;
++                    walk.mutates |=
++                        function.matches_write_function(&self.schema.write_function_list);
+                 }
+                 let column_index = walk
+                     .projection
