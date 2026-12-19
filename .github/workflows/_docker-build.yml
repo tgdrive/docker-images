@@ -61,10 +61,13 @@ jobs:
 
       - name: Check upstream version
         id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
           VERSION=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
             "https://api.github.com/repos/${{ inputs.upstream-repo }}/releases/latest" \
             | jq -r '${{ inputs.version-filter }}')
 
